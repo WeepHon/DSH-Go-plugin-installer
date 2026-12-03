@@ -30,6 +30,15 @@ class ProfileState(val name: String, val manifest: JSONObject, val compatibility
 }
 
 /** 探测到的手机端 DSH-Go 运行环境。 */
+/** 一个已检测到的 dsh-Go 实例（改名共存时会有多个）。 */
+data class Instance(
+    val pkg: String,
+    val rootfs: String,
+    val userId: Int,
+    val running: Boolean,
+    val port: Int
+)
+
 class DshEnv(
     val rootfs: String,
     val pkg: String,
@@ -44,13 +53,15 @@ class DshEnv(
     val engineUp: Boolean,
     val appUid: Int = 0,
     val appGid: Int = 0,
-    val userId: Int = 0
+    val userId: Int = 0,
+    val instances: List<Instance> = emptyList(),
+    val port: Int = 3080
 ) {
     fun hostPath(inside: String): String = if (rootfs == "/") inside else rootfs + inside
     fun insidePath(host: String): String = if (rootfs == "/") host else host.removePrefix(rootfs)
     fun profile(name: String): ProfileState? = profiles.firstOrNull { it.name == name }
     val hasProot: Boolean get() = proot.isNotEmpty()
-    val enginePort: Int get() = 3080
+    val enginePort: Int get() = port
 
     fun summary(): String {
         val sb = StringBuilder()
@@ -86,16 +97,19 @@ object EnvProbe {
         }
     }
 
-    fun discover(scriptsDir: File): Result<DshEnv> {
+    fun discover(
+        scriptsDir: File,
+        preferred: List<String> = emptyList(),
+        preferredPkg: String = ""
+    ): Result<DshEnv> {
         val script = File(scriptsDir, "discover.sh")
         if (!script.isFile) return Result.failure(IllegalStateException("缺少探测脚本"))
-        val sh = "sh " + RootShell.q(script.absolutePath)
-        // 逐个尝试 su 的命名空间参数；成功的那个会固定给后续所有命令使用（KernelSU 常需 -M）
-        val variants = listOf(
-            emptyList<String>(),
-            listOf("-M"),
-            listOf("--mount-master")
-        )
+        val envPrefix = if (preferredPkg.isEmpty()) "" else "DSH_PI_PKG=" + RootShell.q(preferredPkg) + " "
+        val sh = envPrefix + "sh " + RootShell.q(script.absolutePath)
+        // 上次成功的 su 参数优先试（KernelSU 需要 -M）；失败再逐个试。
+        // 普通 su -c 在 KernelSU 下看不到 dsh-Go 私有目录，脚本会白跑十几秒，所以排后面。
+        val variants = (listOf(preferred) + listOf(emptyList(), listOf("-M"), listOf("--mount-master")))
+            .distinct()
         var best: ExecResult? = null
         var okPrefix: List<String>? = null
         for (pref in variants) {
@@ -108,7 +122,7 @@ object EnvProbe {
             // nsenter 兜底：仅用于探测，后续命令仍走普通 su
             for (ns in listOf("nsenter", "/system/bin/nsenter")) {
                 val r = RootShell.runArgs(
-                    listOf("-c", ns + " -t 1 -m -- /system/bin/sh " + RootShell.q(script.absolutePath)), 120_000
+                    listOf("-c", ns + " -t 1 -m -- " + envPrefix + " /system/bin/sh " + RootShell.q(script.absolutePath)), 120_000
                 )
                 if (r.out.contains("OK=1")) { best = r; break }
             }
@@ -129,7 +143,23 @@ object EnvProbe {
         val buf = StringBuilder()
         var inDiag = false
         val diag = ArrayList<String>()
+        val instances = ArrayList<Instance>()
         for (line in result.out.split("\n")) {
+            if (line.startsWith("@@CAND ")) {
+                val parts = line.removePrefix("@@CAND ").split('|')
+                if (parts.size >= 5) {
+                    instances.add(
+                        Instance(
+                            pkg = parts[0],
+                            rootfs = parts[1],
+                            userId = parts[2].toIntOrNull() ?: 0,
+                            running = parts[3] == "1",
+                            port = parts[4].toIntOrNull() ?: 3080
+                        )
+                    )
+                }
+                continue
+            }
             if (line == "@@DIAG") { inDiag = true; continue }
             if (line.startsWith("@@FILE ")) {
                 current = line.removePrefix("@@FILE ").trim()
@@ -198,10 +228,12 @@ object EnvProbe {
             runtimeVersion = runtime?.optString("runtimeVersion") ?: "",
             profiles = profiles,
             dshGoPlugins = dshGoPlugins,
-            engineUp = isPortOpen(3080),
+            engineUp = kv["RUNNING"] == "1" && isPortOpen(kv["PORT"]?.toIntOrNull() ?: 3080),
             appUid = kv["APP_UID"]?.toIntOrNull() ?: 0,
             appGid = kv["APP_GID"]?.toIntOrNull() ?: 0,
-            userId = kv["USER_ID"]?.toIntOrNull() ?: 0
+            userId = kv["USER_ID"]?.toIntOrNull() ?: 0,
+            instances = instances,
+            port = kv["PORT"]?.toIntOrNull() ?: 3080
         )
         Logx.i("环境探测完成：$rootfs，profile=${profiles.joinToString(",") { it.name }}，proot=${if (env.proot.isEmpty()) "缺失" else "已找到"}")
         return Result.success(env)

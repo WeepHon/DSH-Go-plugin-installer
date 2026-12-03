@@ -268,7 +268,7 @@ object Compat {
 }
 
 object Installer {
-    private const val BOOT_INDEX = "/opt/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js"
+    const val BOOT_INDEX = "/opt/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js"
     private const val UNLOCK_MARK = "dsh-plugin-installer: [compat-gate]"
     private const val TMP = ".plugin-installer-tmp"
 

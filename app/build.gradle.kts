@@ -11,8 +11,8 @@ android {
         applicationId = "com.dshgo.plugininstaller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.1.4"
+        versionCode = 24
+        versionName = "1.4.2"
     }
 
     buildTypes {
@@ -52,7 +52,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.documentfile:documentfile:1.0.0")
-    // 离线缓存里只有 1.7.3；appcompat 传递依赖的 1.6.4 未缓存，显式提升避免离线构建失败
+    // appcompat 会传递依赖较旧的 coroutines，这里统一提升版本
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 }
 
@@ -61,7 +61,7 @@ configurations.all {
         force("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
         force("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
         force("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.7.3")
-        // 离线缓存只有这些版本的 jar；Kotlin 1.9.22 的 stdlib 与 1.9.10 的 jdk7/jdk8 兼容
+        // 统一 Kotlin stdlib 版本，避免 jdk7/jdk8 与 stdlib 版本不一致导致的构建冲突
         force("org.jetbrains.kotlin:kotlin-stdlib:1.9.22")
         force("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.10")
         force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.10")

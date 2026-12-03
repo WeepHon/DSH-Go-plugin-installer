@@ -19,6 +19,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "dsh-plugin-installer"
+rootProject.name = "dshgo-plugin-installer"
 
 include(":app")

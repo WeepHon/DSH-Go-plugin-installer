@@ -57,10 +57,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnUnlock: MaterialButton
     private lateinit var btnUnlockRestore: MaterialButton
     private lateinit var tvBackups: TextView
-    private lateinit var btnRestoreLatest: MaterialButton
+    private lateinit var btnManageBackups: MaterialButton
+    private lateinit var btnCleanBackups: MaterialButton
     private lateinit var btnRepair: MaterialButton
     private lateinit var btnForceClean: MaterialButton
     private lateinit var btnRestoreSafe: MaterialButton
+    private lateinit var cardTarget: com.google.android.material.card.MaterialCardView
+    private lateinit var tvTarget: TextView
+    private lateinit var listTarget: LinearLayout
+    private lateinit var btnTargetManual: MaterialButton
     private lateinit var tvLog: TextView
     private lateinit var btnCopyLog: MaterialButton
     private lateinit var btnSaveDiag: MaterialButton
@@ -73,8 +78,9 @@ class MainActivity : AppCompatActivity() {
     private var prepared: PluginPkg? = null
     private var preflight: PreflightResult? = null
     private var installedVersions: Map<String, Map<String, String>> = emptyMap()
+    private var promptPacks: List<PromptEntry> = emptyList()
     private var unlockActive = false
-    private var backupList: List<String> = emptyList()
+    private var backupList: List<Backups.Info> = emptyList()
     private var profileNames: MutableList<String> = ArrayList()
     private var currentProfile: String = ""
     private var brokenLinks: List<String> = emptyList()
@@ -140,10 +146,15 @@ class MainActivity : AppCompatActivity() {
         btnUnlock = findViewById(R.id.btnUnlock)
         btnUnlockRestore = findViewById(R.id.btnUnlockRestore)
         tvBackups = findViewById(R.id.tvBackups)
-        btnRestoreLatest = findViewById(R.id.btnRestoreLatest)
+        btnManageBackups = findViewById(R.id.btnManageBackups)
+        btnCleanBackups = findViewById(R.id.btnCleanBackups)
         btnRepair = findViewById(R.id.btnRepair)
         btnForceClean = findViewById(R.id.btnForceClean)
         btnRestoreSafe = findViewById(R.id.btnRestoreSafe)
+        cardTarget = findViewById(R.id.cardTarget)
+        tvTarget = findViewById(R.id.tvTarget)
+        listTarget = findViewById(R.id.listTarget)
+        btnTargetManual = findViewById(R.id.btnTargetManual)
         tvLog = findViewById(R.id.tvLog)
         btnCopyLog = findViewById(R.id.btnCopyLog)
         btnSaveDiag = findViewById(R.id.btnSaveDiag)
@@ -152,6 +163,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun wire() {
         btnRefresh.setOnClickListener { refreshAll() }
+        btnTargetManual.setOnClickListener { askTargetPackage() }
         btnPickZip.setOnClickListener {
             zipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "application/x-zip"))
         }
@@ -205,9 +217,8 @@ class MainActivity : AppCompatActivity() {
                 "恢复"
             ) { doRestoreSafe() }
         }
-        btnRestoreLatest.setOnClickListener {
-            confirm("恢复最近一次配置备份？", "会用最近的备份覆盖当前所选配置的 package.json 等元数据。", "恢复") { doRestoreLatest() }
-        }
+        btnManageBackups.setOnClickListener { doManageBackups() }
+        btnCleanBackups.setOnClickListener { doPruneBackups() }
         btnCopyLog.setOnClickListener {
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("DSH 插件安装器日志", Logx.snapshot()))
@@ -288,7 +299,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@execute
             }
-            val res = EnvProbe.discover(scriptsDir)
+            val savedMode = prefs.getString("root_mode", "") ?: ""
+            val preferred = if (savedMode.isEmpty()) emptyList() else savedMode.split(' ')
+            val targetPkg = prefs.getString("target_pkg", "") ?: ""
+            val res = EnvProbe.discover(scriptsDir, preferred, targetPkg)
             if (res.isFailure) {
                 val msg = res.exceptionOrNull()?.message ?: "环境探测失败"
                 ui.post {
@@ -298,6 +312,7 @@ class MainActivity : AppCompatActivity() {
                 return@execute
             }
             val e = res.getOrThrow()
+            prefs.edit().putString("root_mode", RootShell.modePrefix().joinToString(" ")).apply()
             val versions = LinkedHashMap<String, Map<String, String>>()
             for (p in e.profiles) {
                 val third = p.dependencies.map { it.first }.filter { !isInternal(it) }
@@ -307,18 +322,21 @@ class MainActivity : AppCompatActivity() {
             }
             val broken = try { Installer.findBroken(e) } catch (ex: Exception) { emptyList() }
             val unlock = try { Installer.unlockStatus(e) } catch (ex: Exception) { false }
-            val backups = try { Installer.listBackups(e) } catch (ex: Exception) { emptyList() }
+            val backups = try { Backups.list(e) } catch (ex: Exception) { emptyList<Backups.Info>() }
+            val packs = try { PromptInstaller.list(e) } catch (ex: Exception) { emptyList() }
             ui.post {
                 env = e
                 installedVersions = versions
                 brokenLinks = broken
                 unlockActive = unlock
                 backupList = backups
+                promptPacks = packs
                 if (currentProfile.isEmpty() || e.profile(currentProfile) == null) {
                     currentProfile = e.profiles.firstOrNull()?.name ?: ""
                 }
                 setBusy(false)
                 renderAll()
+                renderTargets(e)
                 val pending = pendingUri
                 if (pending != null) {
                     pendingUri = null
@@ -364,11 +382,100 @@ class MainActivity : AppCompatActivity() {
         swAllowIncompat.visibility = View.GONE
     }
 
+    /** 多个 dsh-Go 共存时，让用户点一下选目标实例。 */
+    private fun renderTargets(e: DshEnv) {
+        val list = e.instances
+        cardTarget.visibility = View.VISIBLE
+        if (list.isEmpty()) {
+            tvTarget.text = "没有列出实例，可在下方手动填写包名。当前：${e.pkg}"
+            listTarget.removeAllViews()
+            return
+        }
+        val saved = prefs.getString("target_pkg", "") ?: ""
+        val current = list.firstOrNull { it.pkg == e.pkg }
+        tvTarget.text = when {
+            list.size == 1 -> "目标 App：${list[0].pkg}。若不对，点下方手动填包名。"
+            saved.isNotEmpty() && current != null -> "当前目标：${current.pkg}（装插件、卸载、重启都只对它生效）"
+            else -> "检测到 ${list.size} 个 dsh-Go 实例，请选择要给哪个装插件。选一次会记住。"
+        }
+        listTarget.removeAllViews()
+        for (inst in list) {
+            val chosen = inst.pkg == e.pkg && prefs.getString("target_pkg", "") == inst.pkg
+            val box = LinearLayout(this)
+            box.orientation = LinearLayout.VERTICAL
+            box.setPadding(0, dp(6), 0, dp(6))
+
+            val title = TextView(this)
+            title.text = (if (chosen) "✔ " else "") + inst.pkg
+            title.textSize = 14f
+            title.setTextColor(themeColor(com.google.android.material.R.attr.colorOnSurface))
+            box.addView(title)
+
+            val sub = TextView(this)
+            val state = if (inst.running) "运行中 · 端口 ${inst.port}" else "未运行"
+            sub.text = "$state · " + (if (inst.rootfs.startsWith("/data/user/")) "用户 ${inst.userId}" else "主用户")
+            sub.textSize = 12f
+            sub.setTextColor(themeColor(android.R.attr.textColorSecondary))
+            box.addView(sub)
+
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            val pick = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+            pick.text = if (chosen) "已选中" else "就装这个"
+            pick.isEnabled = !chosen && !busy
+            pick.setOnClickListener { chooseTarget(inst) }
+            row.addView(pick)
+            val open = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+            open.text = "打开看看"
+            open.setOnClickListener { openInstance(inst) }
+            row.addView(open)
+            box.addView(row)
+
+            listTarget.addView(box)
+        }
+    }
+
+    private fun chooseTarget(inst: Instance) {
+        prefs.edit().putString("target_pkg", inst.pkg).apply()
+        Logx.i("目标 App 已切换为：${inst.pkg}")
+        toast("已选择 ${inst.pkg}")
+        refreshAll()
+    }
+
+    private fun openInstance(inst: Instance) {
+        io.execute {
+            RootShell.run(
+                "am start --user " + inst.userId +
+                    " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p " + RootShell.q(inst.pkg) +
+                    " >/dev/null 2>&1; true", 30_000
+            )
+        }
+    }
+
+    private fun askTargetPackage() {
+        val input = EditText(this)
+        input.hint = "例如 com.example.dsh_app"
+        input.setText(prefs.getString("target_pkg", ""))
+        AlertDialog.Builder(this)
+            .setTitle("手动指定包名")
+            .setView(input)
+            .setPositiveButton("使用") { _, _ ->
+                val pkg = input.text.toString().trim()
+                if (pkg.isEmpty()) { toast("包名不能为空"); return@setPositiveButton }
+                prefs.edit().putString("target_pkg", pkg).apply()
+                toast("已设为 $pkg")
+                refreshAll()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun renderStatus(e: DshEnv) {
         val sb = StringBuilder()
         sb.append("Root：已授权 ✓\n")
         sb.append("运行时：").append(e.summary()).append('\n')
         sb.append("引擎：").append(if (e.engineUp) "运行中（127.0.0.1:${e.enginePort}）" else "未运行（安装不依赖引擎，重启后插件生效）").append('\n')
+        sb.append("目标 App：").append(if (e.pkg.isEmpty()) "未知" else e.pkg).append('\n')
         sb.append("运行时目录：").append(e.rootfs).append('\n')
         sb.append("配置：").append(if (profileNames.isEmpty()) e.profiles.joinToString(", ") { it.name } else currentProfile).append('\n')
         sb.append("dsh-go 原生插件：").append(if (e.dshGoPlugins.isEmpty()) "无" else e.dshGoPlugins.joinToString(", "))
@@ -417,6 +524,13 @@ class MainActivity : AppCompatActivity() {
             for ((name, spec) in third) {
                 count++
                 listInstalled.addView(pluginRow(e, p, name, spec))
+            }
+        }
+        if (promptPacks.isNotEmpty()) {
+            listInstalled.addView(sectionLabel("提示词包"))
+            for (pk in promptPacks) {
+                count++
+                listInstalled.addView(promptRow(e, pk))
             }
         }
         tvInstalledEmpty.visibility = if (count == 0) View.VISIBLE else View.GONE
@@ -546,6 +660,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun promptRow(e: DshEnv, pk: PromptEntry): View {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val line1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        line1.addView(TextView(this).apply {
+            text = pk.name
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        line1.addView(TextView(this).apply {
+            text = pk.modeLabel()
+            textSize = 11f
+            setTextColor(themeColor(android.R.attr.textColorSecondary))
+        })
+        container.addView(line1)
+        val line2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        line2.addView(TextView(this).apply {
+            text = "提示词包（Markdown）" + if (pk.title.isNotBlank()) " · " + pk.title else ""
+            textSize = 11f
+            setTextColor(themeColor(android.R.attr.textColorSecondary))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val btn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = "卸载"
+            textSize = 12f
+            isAllCaps = false
+            minWidth = dp(72)
+            setOnClickListener { confirmUninstallPrompt(e, pk) }
+        }
+        line2.addView(btn)
+        container.addView(line2)
+        return container
+    }
+
+    private fun confirmUninstallPrompt(e: DshEnv, pk: PromptEntry) {
+        confirm("卸载提示词包 ${pk.name}",
+            "会从 " + (if (pk.mode == "skill") "技能目录" else "AGENTS.md 的受管区段") + " 里移除它，不影响其它内容。",
+            "卸载") {
+            setBusy(true, "正在卸载…")
+            io.execute {
+                val r = PromptInstaller.uninstall(e, pk.name, cacheDir)
+                ui.post {
+                    setBusy(false)
+                    toast(r.message)
+                    appendLogLine(r.text())
+                    refreshAll()
+                }
+            }
+        }
+    }
+
     private fun analyzeZip(uri: Uri) {
         val e = env ?: run { toast("环境未就绪，请先刷新"); return }
         setBusy(true, "正在解析插件包…")
@@ -553,7 +727,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 val opDir = File(opRoot, "current")
                 val pkg = PluginAnalyzer.prepareFromUri({ u -> contentResolver.openInputStream(u) }, uri, opDir)
-                val pf = Compat.preflight(e, pkg, scriptsDir, cacheDir, exemptionsOf(e, currentProfile))
+                val pf = if (pkg.kind == "prompt") PreflightResult(false, null, null, null, "提示词包不做兼容性检测")
+                    else Compat.preflight(e, pkg, scriptsDir, cacheDir, exemptionsOf(e, currentProfile))
                 ui.post {
                     prepared = pkg
                     preflight = pf
@@ -589,7 +764,8 @@ class MainActivity : AppCompatActivity() {
                     { u -> contentResolver.openInputStream(u) },
                     opDir
                 )
-                val pf = Compat.preflight(e, pkg, scriptsDir, cacheDir, exemptionsOf(e, currentProfile))
+                val pf = if (pkg.kind == "prompt") PreflightResult(false, null, null, null, "提示词包不做兼容性检测")
+                    else Compat.preflight(e, pkg, scriptsDir, cacheDir, exemptionsOf(e, currentProfile))
                 ui.post {
                     prepared = pkg
                     preflight = pf
@@ -630,6 +806,15 @@ class MainActivity : AppCompatActivity() {
         if (p.peers.isNotEmpty()) {
             sb.append("要求运行时：").append(p.peers.entries.joinToString("；") { "${it.key} ${it.value}" }).append('\n')
         }
+        if (p.kind == "prompt") {
+            sb.append("内容：").append(p.promptFiles.joinToString("、")).append('\n')
+            sb.append("说明：安装时可选择写进 AGENTS.md（全局指令）或做成技能（按需加载），不写 DSH 配置。")
+            env?.let { sb.append("\n位置：").append(p.targetInside(it)) }
+            tvPlugin.text = sb.toString().trimEnd()
+            swAllowIncompat.visibility = View.GONE
+            updateInstallButton()
+            return
+        }
         val pf = preflight
         when {
             pf == null || !pf.ran -> sb.append("兼容性：未能检测（").append(pf?.error ?: "未检测").append("）\n")
@@ -648,7 +833,8 @@ class MainActivity : AppCompatActivity() {
     private fun updateInstallButton() {
         val e = env
         val p = prepared
-        var enabled = e != null && p != null && !busy && currentProfile.isNotEmpty() && e.profiles.isNotEmpty()
+        var enabled = e != null && p != null && !busy && e.profiles.isNotEmpty() &&
+            (p.kind == "prompt" || currentProfile.isNotEmpty())
         if (preflight?.incompatible == true && !swAllowIncompat.isChecked) enabled = false
         btnInstall.isEnabled = enabled
     }
@@ -658,12 +844,74 @@ class MainActivity : AppCompatActivity() {
     private fun doInstall() {
         val e = env ?: run { toast("环境未就绪"); return }
         val p = prepared ?: run { toast("请先选择插件包"); return }
+        if (p.kind == "prompt") { choosePromptMode(e, p); return }
         if (currentProfile.isEmpty()) { toast("没有可用的配置"); return }
         val incompatible = preflight?.incompatible == true
         if (incompatible && !swAllowIncompat.isChecked) {
             toast("该插件与当前 DSH 版本不兼容，请先勾选允许")
             return
         }
+        val target = p.targetInside(e)
+        if (p.kind == "npm") {
+            AlertDialog.Builder(this)
+                .setTitle("这不是 DSH 插件")
+                .setMessage(
+                    "这个包里既没有 `dsh.bundle.patch`（Cordis 插件），也没有 `dshGo` 清单，" +
+                        "只找到一个普通 package.json：\n\n${p.name}@${p.version}\n\n" +
+                        "装进去只会变成一条普通 npm 依赖，不会出现在 dsh-Go 的插件列表里，" +
+                        "也不会生效。如果它是别的项目/程序的源码包，请取消。\n\n" +
+                        "（插件类型应该显示为「Cordis 插件（bundle）」或「dsh-go 原生插件」。）"
+                )
+                .setNegativeButton("取消", null)
+                .setPositiveButton("仍要安装") { _, _ -> confirmAndInstall(e, p, incompatible) }
+                .show()
+            return
+        }
+        confirmAndInstall(e, p, incompatible)
+    }
+
+    private fun choosePromptMode(e: DshEnv, p: PluginPkg) {
+        val options = arrayOf(
+            "写入全局指令 AGENTS.md（所有会话生效）",
+            "安装为技能 skill（按需加载，适合长提示词）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("安装提示词包 ${p.name}")
+            .setItems(options) { _, which ->
+                val mode = if (which == 0) "agents" else "skill"
+                val where = if (mode == "agents") "${e.dshHome}/AGENTS.md"
+                    else "${e.dshHome}/skills/${PromptInstaller.slugOf(p.name)}/SKILL.md"
+                confirm(
+                    "安装提示词包",
+                    "会写入：\n$where\n\n写入前会先备份 AGENTS.md，之后可在「已安装」里卸载。\n\n" +
+                        "注意：全局指令影响所有会话；这种提示词通常是为其它模型写的，效果不一定一致。",
+                    "安装"
+                ) {
+                    setBusy(true, "正在写入提示词…")
+                    tvInstallLog.visibility = View.VISIBLE
+                    tvInstallLog.text = "开始安装提示词包…"
+                    io.execute {
+                        val r = PromptInstaller.install(e, p, mode, cacheDir)
+                        ui.post {
+                            setBusy(false)
+                            tvInstallLog.text = r.text()
+                            appendLogLine(r.text())
+                            toast(r.message)
+                            if (r.ok) {
+                                prepared = null
+                                preflight = null
+                                renderPlugin()
+                                refreshAll()
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun confirmAndInstall(e: DshEnv, p: PluginPkg, incompatible: Boolean) {
         val target = p.targetInside(e)
         confirm(
             "安装 ${p.name}@${p.version}",
@@ -762,17 +1010,88 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun doRestoreLatest() {
-        val e = env ?: return
-        if (currentProfile.isEmpty()) { toast("没有可用的配置"); return }
-        setBusy(true, "正在恢复备份…")
+    /** 备份列表 → 选中一份 → 看说明 → 恢复 / 删除。 */
+    private fun doManageBackups() {
+        val e = env ?: run { toast("环境未就绪，请先刷新"); return }
+        val infos = backupList
+        if (infos.isEmpty()) { toast("还没有备份"); return }
+        val labels = infos.map { info ->
+            "${Backups.timeOf(info.id)} · ${Backups.kindLabel(info.kind)} · ${info.bytes / 1024} KB"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("备份（共 ${infos.size} 个，点一项查看详情）")
+            .setItems(labels) { _, which -> showBackupDetail(e, infos[which]) }
+            .setNeutralButton("只留最近 5 个") { _, _ -> doPruneBackups() }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showBackupDetail(e: DshEnv, info: Backups.Info) {
+        val desc = try {
+            Backups.describe(e, info)
+        } catch (ex: Exception) {
+            "读取说明失败：${ex.message}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("备份 " + Backups.timeOf(info.id))
+            .setMessage(desc)
+            .setPositiveButton("恢复这份") { _, _ ->
+                confirm("确认恢复", "会用这份备份覆盖当前配置。\n\n" + desc, "恢复") {
+                    doRestoreBackup(e, info)
+                }
+            }
+            .setNeutralButton("删除这份") { _, _ ->
+                confirm("删除这份备份", "只删除备份副本，不影响正在使用的配置，删除后无法找回：\n\n${info.id}", "删除") {
+                    doDeleteBackup(e, info)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun doRestoreBackup(e: DshEnv, info: Backups.Info) {
+        setBusy(true, "正在恢复 ${info.id}…")
+        tvInstallLog.visibility = View.VISIBLE
         io.execute {
-            val r = Installer.restoreLatest(e, currentProfile)
+            val r = try {
+                Backups.restore(e, info, currentProfile, cacheDir)
+            } catch (ex: Exception) {
+                InstallResult(false, emptyList(), "恢复失败：" + (ex.message ?: ""))
+            }
             ui.post {
                 setBusy(false)
+                tvInstallLog.text = r.text()
                 appendLogLine(r.text())
                 toast(r.message)
                 refreshAll()
+            }
+        }
+    }
+
+    private fun doDeleteBackup(e: DshEnv, info: Backups.Info) {
+        setBusy(true, "正在删除备份…")
+        io.execute {
+            val ok = try { Backups.delete(e, info) } catch (ex: Exception) { false }
+            ui.post {
+                setBusy(false)
+                toast(if (ok) "已删除备份 ${info.id}" else "删除失败，可能没有权限")
+                if (ok) Logx.i("已删除备份：${info.id}")
+                refreshAll()
+            }
+        }
+    }
+
+    private fun doPruneBackups() {
+        val e = env ?: run { toast("环境未就绪，请先刷新"); return }
+        confirm("清理旧备份", "只保留最近 5 个备份，更早的全部删除。\n\n当前共 ${backupList.size} 个，会删除 ${(backupList.size - 5).coerceAtLeast(0)} 个。", "清理") {
+            setBusy(true, "正在清理旧备份…")
+            io.execute {
+                val n = try { Backups.prune(e, 5) } catch (ex: Exception) { 0 }
+                ui.post {
+                    setBusy(false)
+                    toast(if (n > 0) "已删除 $n 个旧备份" else "没有需要清理的备份")
+                    refreshAll()
+                }
             }
         }
     }
@@ -801,11 +1120,13 @@ class MainActivity : AppCompatActivity() {
         btnUnlock.isEnabled = !unlockActive && !busy
         btnUnlockRestore.isEnabled = unlockActive && !busy
         tvBackups.text = if (backupList.isEmpty()) {
-            "配置备份：暂无"
+            "备份：暂无"
         } else {
-            "配置备份：${backupList.size} 个（最近 ${backupList.first()}）"
+            val latest = backupList.first()
+            "备份：${backupList.size} 个 · 最近 ${Backups.timeOf(latest.id)}（${Backups.kindLabel(latest.kind)}）"
         }
-        btnRestoreLatest.isEnabled = backupList.isNotEmpty() && !busy
+        btnManageBackups.isEnabled = backupList.isNotEmpty() && !busy
+        btnCleanBackups.isEnabled = backupList.size > 5 && !busy
     }
 
     /** 手动按名字强制清理：插件坏了、已安装列表里又看不到时的救急入口。 */
@@ -895,7 +1216,8 @@ class MainActivity : AppCompatActivity() {
         if (value) {
             btnUnlock.isEnabled = false
             btnUnlockRestore.isEnabled = false
-            btnRestoreLatest.isEnabled = false
+            btnManageBackups.isEnabled = false
+            btnCleanBackups.isEnabled = false
         } else {
             env?.let { renderAdvanced(it) }
         }

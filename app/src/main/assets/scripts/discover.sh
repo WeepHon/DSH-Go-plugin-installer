@@ -1,57 +1,74 @@
 #!/system/bin/sh
 # DSH 插件安装器：环境探测（以 root 运行）
-# 输出 KEY=VALUE 行，以及 @@FILE <rootfs 内路径> / @@END 包裹的文件内容。
+# 输出 KEY=VALUE 行；@@CAND <包名>|<rootfs>|<uid>|<运行中0/1>|<端口> 列出所有 dsh-Go 实例；
+# 以及 @@FILE <rootfs 内路径> / @@END 包裹选中实例的配置文件内容。
 set -u
 
 MARKER="etc/dsh-app/runtime.json"
-ROOTFS=""
-STRATEGY=""
+PREF_PKG="${DSH_PI_PKG:-}"
+LOG=/data/local/tmp/dsh-plugin-installer
+mkdir -p "$LOG" 2>/dev/null
+CANDS="$LOG/cands.txt"
+: > "$CANDS"
 
-pick() {
-  [ -n "$1" ] || return 1
-  if [ -f "$1/$MARKER" ]; then ROOTFS="$1"; return 0; fi
-  return 1
+# 运行中检测 + 端口：一次扫完 /proc 里的 proot 进程（逐进程 grep 在手机上很慢）
+RUNMAP="$LOG/run.txt"
+: > "$RUNMAP"
+for f in $(grep -laF -- '--rootfs=' /proc/[0-9]*/cmdline 2>/dev/null | head -n 20); do
+  r=$(grep -aoE -- '--rootfs=[^[:cntrl:]]+' "$f" 2>/dev/null | head -n 1 | sed 's/^--rootfs=//')
+  [ -n "$r" ] || continue
+  p=$(grep -aoE -- '--port=[0-9]+' "$f" 2>/dev/null | head -n 1 | sed 's/^--port=//')
+  printf '%s|%s\n' "$r" "${p:-3080}" >> "$RUNMAP"
+done
+
+probe_runtime() {
+  # $1 = rootfs
+  RUNNING=0
+  PORT=3080
+  line=$(grep -F "$1|" "$RUNMAP" 2>/dev/null | head -n 1)
+  if [ -n "$line" ]; then
+    RUNNING=1
+    PORT=$(printf '%s' "$line" | cut -d'|' -f2)
+  fi
 }
 
-# 0) 测试用覆盖
-if pick "${DSH_PI_ROOTFS:-}"; then STRATEGY=override; fi
+add_cand() {
+  # $1 = pkg, $2 = rootfs
+  [ -n "$1" ] || return 0
+  [ -f "$2/$MARKER" ] || return 0
+  if grep -qF "$1|" "$CANDS" 2>/dev/null; then return 0; fi
+  uid=$(printf '%s' "$2" | sed -n 's#^/data/user/\([0-9]*\)/.*#\1#p')
+  [ -n "$uid" ] || uid=0
+  probe_runtime "$2"
+  printf '%s|%s|%s|%s|%s\n' "$1" "$2" "$uid" "$RUNNING" "$PORT" >> "$CANDS"
+}
 
-# 1) 已知包名直接猜（这个 App 的包名是固定的，换版本也不会变）
-if [ -z "$ROOTFS" ]; then
-  for pkg in io.github.ccch1mneyyy.dsh_app io.github.ccch1mneyyy.dshapp; do
-    if pick "/data/user/0/$pkg/files/runtime/rootfs"; then STRATEGY=known_pkg; break; fi
-    if pick "/data/data/$pkg/files/runtime/rootfs"; then STRATEGY=known_pkg; break; fi
-  done
+# 1) 枚举所有 dsh 相关包（含改名/分身）
+for pkg in io.github.ccch1mneyyy.dsh_app io.github.ccch1mneyyy.dshapp \
+           $(pm list packages 2>/dev/null | sed 's/^package://' | grep -i 'dsh' | tr -d '\r'); do
+  [ -n "$pkg" ] || continue
+  add_cand "$pkg" "/data/user/0/$pkg/files/runtime/rootfs"
+  add_cand "$pkg" "/data/data/$pkg/files/runtime/rootfs"
+done
+
+# 2) 正在运行的 proot 进程（包名可能不含 dsh，靠 rootfs 反推）
+while IFS='|' read -r r pport; do
+  [ -n "$r" ] || continue
+  case "$r" in /data/user/*|/data/data/*) ;; *) continue ;; esac
+  [ -f "$r/$MARKER" ] || continue
+  pkg=$(printf '%s' "$r" | sed 's#^/data/user/[0-9]*/##; s#^/data/data/##; s#/files/runtime/rootfs$##')
+  add_cand "$pkg" "$r"
+done < "$RUNMAP"
+
+# 3) 测试用覆盖
+if [ -n "${DSH_PI_ROOTFS:-}" ] && [ -f "${DSH_PI_ROOTFS}/$MARKER" ]; then
+  add_cand "override" "${DSH_PI_ROOTFS}"
 fi
 
-# 2) 安装包扫描：pm 里带 dsh 的包
-if [ -z "$ROOTFS" ]; then
-  for pkg in $(pm list packages 2>/dev/null | sed 's/^package://' | grep -i 'dsh'); do
-    if pick "/data/user/0/$pkg/files/runtime/rootfs"; then STRATEGY=pm_scan; break; fi
-    if pick "/data/data/$pkg/files/runtime/rootfs"; then STRATEGY=pm_scan; break; fi
-  done
-fi
+COUNT=$(wc -l < "$CANDS" 2>/dev/null | tr -d ' ')
+[ -n "$COUNT" ] || COUNT=0
 
-# 3) 从正在运行的 proot 进程命令行里取 --rootfs=（dsh-Go 启动时会带这个参数）
-if [ -z "$ROOTFS" ]; then
-  for f in /proc/[0-9]*/cmdline; do
-    [ -r "$f" ] || continue
-    r=$(grep -aoE -- '--rootfs=[^[:cntrl:]]+' "$f" 2>/dev/null | head -n 1 | sed 's/^--rootfs=//')
-    [ -n "$r" ] || continue
-    if [ -f "$r/$MARKER" ]; then ROOTFS="$r"; STRATEGY=proc_cmdline; break; fi
-  done
-fi
-
-# 4) 全局兜底搜索
-if [ -z "$ROOTFS" ]; then
-  hit=$(find /data/user /data/data /data/app -maxdepth 7 -type f -name runtime.json \
-        -path '*dsh-app*' 2>/dev/null | head -n 1)
-  if [ -n "$hit" ]; then
-    if pick "$(dirname "$(dirname "$hit")")"; then STRATEGY=find; fi
-  fi
-fi
-
-if [ -z "$ROOTFS" ]; then
+if [ "$COUNT" -eq 0 ]; then
   echo "ERROR=no_rootfs"
   echo "@@DIAG"
   echo "whoami=$(id 2>&1 | head -n 1)"
@@ -59,83 +76,96 @@ if [ -z "$ROOTFS" ]; then
   echo "sdk=$(getprop ro.build.version.sdk 2>/dev/null)"
   echo "su_bin=$(ls -l /system/bin/su 2>&1 | head -n 1)"
   echo "data_user0=$(ls -ld /data/user/0 2>&1 | head -n 1)"
-  echo "data_data=$(ls -ld /data/data 2>&1 | head -n 1)"
   echo "data_data_count=$(ls /data/data 2>/dev/null | wc -l)"
-  echo "data_data_head=$(ls /data/data 2>/dev/null | head -n 8 | tr '\n' ' ')"
-  echo "dshgo_dir=$(ls -ld /data/data/io.github.ccch1mneyyy.dsh_app 2>&1 | head -n 1)"
-  echo "dshgo_files=$(ls /data/data/io.github.ccch1mneyyy.dsh_app/files 2>&1 | head -n 8 | tr '\n' ' ')"
-  echo "dshgo_runtime=$(ls /data/data/io.github.ccch1mneyyy.dsh_app/files/runtime 2>&1 | head -n 8 | tr '\n' ' ')"
   echo "pm_dsh=$(pm list packages 2>&1 | grep -i dsh | head -n 8 | tr '\n' ' ')"
   echo "proc_hits=$(grep -laF -- '--rootfs=' /proc/[0-9]*/cmdline 2>/dev/null | head -n 4 | tr '\n' ' ')"
-  echo "proc_dshgo=$(ps -A 2>/dev/null | grep -i dsh | head -n 6 | tr '\n' ' ')"
   echo "find_hits=$(find /data/user /data/data -maxdepth 7 -type d -path '*files/runtime/rootfs' 2>/dev/null | head -n 5 | tr '\n' ' ')"
-  echo "find_marker=$(find /data/user /data/data -maxdepth 9 -type f -name runtime.json -path '*dsh-app*' 2>/dev/null | head -n 5 | tr '\n' ' ')"
   echo "nsenter=$(command -v nsenter 2>/dev/null || ls /system/bin/nsenter 2>/dev/null || echo none)"
   echo "@@END"
   exit 1
 fi
 
-PKG=$(printf '%s' "$ROOTFS" | sed 's#^/data/user/[0-9]*/##; s#^/data/data/##; s#/files/runtime/rootfs$##')
+# 选哪个：优先用户指定的包名 → 正在运行的 → 有插件的 → 第一个
+ROOTFS=""
+PKG=""
+if [ -n "$PREF_PKG" ]; then
+  line=$(grep -F "$PREF_PKG|" "$CANDS" 2>/dev/null | head -n 1)
+  if [ -n "$line" ]; then
+    PKG=$(printf '%s' "$line" | cut -d'|' -f1)
+    ROOTFS=$(printf '%s' "$line" | cut -d'|' -f2)
+    STRATEGY=preferred
+  fi
+fi
+if [ -z "$ROOTFS" ]; then
+  line=$(awk -F'|' '$4=="1"' "$CANDS" | head -n 1)
+  [ -n "$line" ] || line=$(head -n 1 "$CANDS")
+  PKG=$(printf '%s' "$line" | cut -d'|' -f1)
+  ROOTFS=$(printf '%s' "$line" | cut -d'|' -f2)
+  STRATEGY=auto
+fi
+
+sed 's/^/@@CAND /' "$CANDS"
+
+RUNNING=0; PORT=3080
+line=$(grep -F "$PKG|" "$CANDS" | head -n 1)
+if [ -n "$line" ]; then
+  RUNNING=$(printf '%s' "$line" | cut -d'|' -f4)
+  PORT=$(printf '%s' "$line" | cut -d'|' -f5)
+fi
 USER_ID=$(printf '%s' "$ROOTFS" | sed -n 's#^/data/user/\([0-9]*\)/.*#\1#p')
 [ -n "$USER_ID" ] || USER_ID=0
-APK=$(pm path --user "$USER_ID" "$PKG" 2>/dev/null | head -n 1 | sed 's/^package://')
-[ -n "$APK" ] || APK=$(pm path "$PKG" 2>/dev/null | head -n 1 | sed 's/^package://')
+
+echo "UID=$(id -u 2>/dev/null)"
+echo "APP_UID=$(stat -c %u "$ROOTFS" 2>/dev/null)"
+echo "APP_GID=$(stat -c %g "$ROOTFS" 2>/dev/null)"
+echo "ROOTFS=$ROOTFS"
+echo "PKG=$PKG"
+echo "USER_ID=$USER_ID"
+echo "RUNNING=$RUNNING"
+echo "PORT=$PORT"
+echo "STRATEGY=$STRATEGY"
+
 PROOT=""
+APK=$(pm path "$PKG" 2>/dev/null | sed -n 's/^package://p' | head -n 1)
 if [ -n "$APK" ]; then
-  LIBDIR=$(dirname "$APK")/lib/arm64
-  if [ -f "$LIBDIR/libproot.so" ]; then PROOT="$LIBDIR/libproot.so"; fi
+  d=$(dirname "$APK")
+  if [ -f "$d/lib/arm64/libproot.so" ]; then PROOT="$d/lib/arm64/libproot.so"; fi
 fi
 if [ -z "$PROOT" ]; then
   PROOT=$(find /data/app -path '*lib/arm64/libproot.so' 2>/dev/null | head -n 1)
 fi
-
-DSH_HOME=/root/.dsh
-if [ ! -d "$ROOTFS$DSH_HOME" ]; then
-  DSH_HOME=$(ls -d "$ROOTFS"/root/.dsh "$ROOTFS"/home/*/.dsh 2>/dev/null | head -n 1)
-  DSH_HOME=${DSH_HOME#"$ROOTFS"}
-  [ -n "$DSH_HOME" ] || DSH_HOME=/root/.dsh
-fi
-
-echo "UID=$(id -u 2>/dev/null)"
-APP_UID=$(stat -c %u "$ROOTFS" 2>/dev/null || echo 0)
-APP_GID=$(stat -c %g "$ROOTFS" 2>/dev/null || echo 0)
-echo "APP_UID=$APP_UID"
-echo "APP_GID=$APP_GID"
-echo "ROOTFS=$ROOTFS"
-echo "PKG=$PKG"
-echo "USER_ID=$USER_ID"
 echo "PROOT=$PROOT"
-echo "DSH_HOME=$DSH_HOME"
-echo "SDCARD=$([ -d /sdcard ] && echo 1 || echo 0)"
-[ -f "$ROOTFS/etc/dsh-app/runtime.json" ] && echo "RUNTIME_JSON=1"
 
-dump() {
-  echo "@@FILE $1"
-  cat "$ROOTFS$1" 2>/dev/null
-  echo "@@END"
-}
-
-dump /etc/dsh-app/runtime.json
-
-for pdir in "$ROOTFS$DSH_HOME"/profiles/*; do
-  [ -d "$pdir" ] || continue
-  name=$(basename "$pdir")
-  echo "@@PROFILE $name"
-  for f in package.json compatibility.json; do
-    if [ -f "$pdir/$f" ]; then
-      echo "@@FILE $DSH_HOME/profiles/$name/$f"
-      cat "$pdir/$f" 2>/dev/null
-      echo "@@END"
-    fi
-  done
-done
-
-# dsh-go 原生插件目录里的清单（只列目录名，读安装在 App 侧做）
-if [ -d "$ROOTFS$DSH_HOME/dsh-go/plugins" ]; then
-  for d in "$ROOTFS$DSH_HOME/dsh-go/plugins"/*; do
-    [ -d "$d" ] && echo "DSHGO_PLUGIN=$(basename "$d")"
+DSH_HOME=${DSH_HOME:-/root/.dsh}
+if [ ! -d "$ROOTFS$DSH_HOME" ]; then
+  for h in /root/.dsh /home/*/.dsh; do
+    if [ -d "$ROOTFS$h" ]; then DSH_HOME=$h; break; fi
   done
 fi
-
-echo "STRATEGY=$STRATEGY"
+echo "DSH_HOME=$DSH_HOME"
+echo "SDCARD=/storage/emulated/0"
+echo "RUNTIME_JSON=1"
+echo "PROFILE="
+echo "DSHGO_DIR=$([ -d "$ROOTFS$DSH_HOME/dsh-go/plugins" ] && echo 1)"
+echo "DSHGO_PLUGIN="
 echo "OK=1"
+
+if [ -f "$ROOTFS/etc/dsh-app/runtime.json" ]; then
+  echo "@@FILE /etc/dsh-app/runtime.json"
+  cat "$ROOTFS/etc/dsh-app/runtime.json"
+  echo "@@END"
+fi
+for d in "$ROOTFS$DSH_HOME"/profiles/*/; do
+  [ -d "$d" ] || continue
+  p=$(basename "$d")
+  if [ -f "$d/package.json" ]; then
+    echo "@@FILE $DSH_HOME/profiles/$p/package.json"
+    cat "$d/package.json"
+    echo "@@END"
+  fi
+  if [ -f "$d/compatibility.json" ]; then
+    echo "@@FILE $DSH_HOME/profiles/$p/compatibility.json"
+    cat "$d/compatibility.json"
+    echo "@@END"
+  fi
+done

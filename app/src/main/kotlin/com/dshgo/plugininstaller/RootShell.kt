@@ -137,7 +137,12 @@ object RootShell {
             reader.join(1500)
             val result = ExecResult(p.exitValue(), synchronized(sb) { sb.toString() })
             if (!result.ok) {
-                Logx.i("命令失败(code=${result.code})：${args.lastOrNull()?.take(240) ?: bin} → ${result.out.trim().take(200)}")
+                val cmdText = args.lastOrNull() ?: bin
+                // 探测类命令（readlink / test / cat 不存在文件）失败是正常结果，不刷日志
+                val probe = (result.out.isBlank() &&
+                    (cmdText.startsWith("readlink ") || cmdText.startsWith("test ") || cmdText.startsWith("cat "))) ||
+                    (cmdText.startsWith("cat ") && result.out.contains("No such file"))
+                if (!probe) Logx.i("命令失败(code=${result.code})：${cmdText.take(240)} → ${result.out.trim().take(200)}")
             }
             result
         } catch (e: Throwable) {

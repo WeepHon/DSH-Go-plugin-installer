@@ -1,11 +1,47 @@
 # DSHGO 插件安装器（dshgo-plugin-installer）
 
+## 1.4.5 · DSH 0.3.0-rc.2（versionCode 27）
+按手机 app-boot 返回的运行时版本登记豁免，已有精确豁免单独显示。安装前再次预检，成功检测到版本或不兼容状态变化时要求重新确认。尚未真机验证。
+
+
 在手机上给 [dsh-Go](https://github.com/ccch1mneyyy/dsh-Go) 安装本地 DSH 插件，不用连电脑、不用命令行。
 
 dsh-Go 是运行在 Android 上的 DeepSeek Harness 客户端，插件装在它的私有目录里（proot 内的 `$DSH_HOME`）。
 本工具用 Root 进入该目录，调用 DSH 官方的 `dsh plugin` 命令完成安装，并提供状态查看、卸载、版本豁免、启动修复等功能。
 
 > 需要 **Root**（KernelSU / Magisk / APatch 均可）。没有 Root 读不到 dsh-Go 的私有目录，本工具无法工作。
+
+## 1.4.4 更新说明
+
+修复一次真实的安装失败：插件解析、preflight 都通过，但官方 `dsh plugin add` 在最后阶段报
+`EACCES: permission denied, open '/root/.dsh/profiles/web/package.json'`，随后还留下一个坏的
+`node_modules` 链接，导致 dsh-Go 下次启动直接起不来。
+
+根因是 Android 应用进程默认 `umask 0077`，安装器 fork 出来的 proot / pnpm 继承了它，
+pnpm 重写 profile 时会按 `0666 & ~0077` 把 `package.json`、`pnpm-lock.yaml` 建成 `0600`，
+紧接着 CLI 自己再读就 EACCES。
+
+- **启动时设置 `umask 022`**（`MainActivity.onCreate` 第一行，`Os.umask(18)`），
+  之后由本进程 fork 的 proot / pnpm / dsh 全部继承。
+- **`install.sh` 顶部 `umask 022`**，复制插件后补 `chmod -R a+rX`，保证插件目录对引擎可读可穿越。
+- **失败自动修权限并重试一次**：`repairProfilePerms()` 把 profile 目录改 `755`、清单/锁文件改 `644`，
+  再跑一次 CLI；成功路径也会校正一次权限。
+- **失败时清理坏链接**：最终失败会删掉本次在 `node_modules/<插件名>` 留下的软链，
+  避免「安装失败 → 下次启动被 realpath 拖死」。
+
+正式版沿用发布签名。
+
+## 1.4.3 更新说明
+
+- **启用时同步 `cordis.patch.yml` 的 `disabled`**：插件包/安全模式可能在 profile 的
+  `cordis.patch.yml` 里留一条 `- id: <插件名>` + `disabled: true`。patch 的优先级高于
+  `dsh.profile.bundles`，以前只改 bundles 会显示「已启用」但插件实际没加载。现在点「启用」
+  会把同名条目里的 `disabled` 改成 `false`（找不到同 id 块、或块内没有 `disabled` 行就
+  不动文件，绝不新增条目）。
+- **安装结果提示更准确**：插件装上了但没有被自动启用时，不再说「重启后生效」，而是提示
+  去「已安装插件」里手动启用；自动启用且 patch 里有 `disabled: true` 时，安装过程也会同步。
+- 版本 1.4.3 / versionCode 25，签名证书不变，可直接覆盖安装 1.4.2。
+- 仍是只改 `disabled` 这一行，不改 patch 里的其它键；写入前照旧先备份 profile。
 
 ## 功能
 
@@ -21,7 +57,7 @@ dsh-Go 是运行在 Android 上的 DeepSeek Harness 客户端，插件装在它�
 - **安装**：复制到 `$DSH_HOME/local-plugins/<名>-<版本>`（dsh-go 原生插件放 `dsh-go/plugins/<名>`）→ 调用官方 CLI
 - **安装后加固**：把 `node_modules` 里的软链换成真实目录、修正属主（见下）
 - **提示词包安装**：写进 `$DSH_HOME/AGENTS.md` 的受管区段（全局指令），或做成 `skills/<名>/SKILL.md`（按需加载）；只取包内最大的 `.md`，支持一键卸载
-- **已安装列表**：显示版本，可启用/禁用 bundle、卸载插件和提示词包
+- **已安装列表**：显示版本，可启用/禁用 bundle、卸载插件和提示词包；启用时会同步 `cordis.patch.yml` 的 `disabled`
 - **版本豁免**：对不兼容插件写 `compatibility.json`
 - **解除/还原版本限制（高级）**：直接给 DSH 的兼容性判定函数打补丁，可逐字节还原
 - **启动修复**：清理失效的依赖条目、bundles 残留、`node_modules` 孤儿条目、坏软链
@@ -58,6 +94,10 @@ apksigner sign --ks your.keystore --ks-key-alias your_key \
 ```
 
 `local.properties`（`sdk.dir=...`）由 Android Studio 自动生成，不要提交。
+
+签名也可以交给 Gradle：把 `keystore.properties.example` 复制成 `keystore.properties` 并填好
+`storeFile / storePassword / keyAlias / keyPassword`，`assembleRelease` 会直接产出已签名 APK；
+该文件已在 `.gitignore` 里，别提交。
 
 在 arm64 Linux（Termux + proot、部分云环境）上构建时，官方 `aapt2` 可能没有对应架构的二进制。
 在 `~/.gradle/gradle.properties`（不要写进仓库）里指向可用的 aapt2 即可：

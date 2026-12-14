@@ -107,6 +107,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Android 应用进程默认 umask 0077，会把 CLI 写出的 profile/package.json、
+        // pnpm-lock.yaml 变成 0600，下次 DSH 以不同 uid 运行即 EACCES。
+        // 改成 022（0644/0755），之后由本进程 fork 的 proot / pnpm / dsh 都会继承。
+        try {
+            android.system.Os.umask(18) // 022 八进制 = 18 十进制
+        } catch (_: Throwable) {
+        }
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         bindViews()
@@ -121,7 +128,7 @@ class MainActivity : AppCompatActivity() {
 
         wire()
         bindSafetySwitch()
-        appendLogLine("DSH 插件安装器 v1.0.0 已启动")
+        appendLogLine("DSH 插件安装器 v1.4.5 已启动")
         refreshAll()
     }
 
@@ -818,6 +825,7 @@ class MainActivity : AppCompatActivity() {
         val pf = preflight
         when {
             pf == null || !pf.ran -> sb.append("兼容性：未能检测（").append(pf?.error ?: "未检测").append("）\n")
+            pf.exempted -> sb.append("兼容性：版本范围不匹配，已对 ${pf.runtime} 豁免。升级后需重新检查。\n")
             pf.compatible == true -> sb.append("兼容性：兼容 ").append(pf.runtime ?: "").append(" ✓\n")
             else -> sb.append("兼容性：不兼容（要求 ").append(pf.requirements ?: "未知").append("），需打开下面的开关\n")
         }
@@ -923,9 +931,20 @@ class MainActivity : AppCompatActivity() {
             tvInstallLog.text = "开始安装…"
             io.execute {
                 val allow = incompatible && swAllowIncompat.isChecked
+                val fresh = Compat.preflight(e, p, scriptsDir, cacheDir, exemptionsOf(e, currentProfile))
+                if (fresh.ran && (fresh.incompatible != incompatible || fresh.runtime != preflight?.runtime)) {
+                    ui.post {
+                        preflight = fresh
+                        swAllowIncompat.isChecked = false
+                        setBusy(false)
+                        renderPlugin()
+                        tvInstallLog.text = "目标版本或豁免状态变化，请重新确认。"
+                    }
+                    return@execute
+                }
                 val r = Installer.install(
                     e, p, currentProfile, allow, File(opRoot, "current"), scriptsDir, cacheDir,
-                    allowDirect = !swSafetyOnly.isChecked
+                    allowDirect = !swSafetyOnly.isChecked, runtime = fresh.runtime ?: e.dshVersion
                 )
                 ui.post {
                     setBusy(false)

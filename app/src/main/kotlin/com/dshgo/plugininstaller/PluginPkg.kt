@@ -47,7 +47,8 @@ data class PreflightResult(
     val requirements: String?,
     val error: String?
 ) {
-    val incompatible: Boolean get() = compatible == false
+    var exempted: Boolean = false
+    val incompatible: Boolean get() = compatible == false && !exempted
 }
 
 object PluginAnalyzer {

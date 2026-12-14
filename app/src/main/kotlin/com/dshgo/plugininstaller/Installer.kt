@@ -241,7 +241,7 @@ object Compat {
                     PreflightResult(false, runtime, null, null, o.optString("error", "未知错误"))
                 } else {
                     val issue = o.opt("issue")
-                    val compatible = o.optBoolean("compatible", true)
+                    val compatible = o.getBoolean("compatible")
                     val reqText = if (issue is JSONObject) {
                         issue.optJSONObject("requirements")?.let { req ->
                             val sb = StringBuilder()
@@ -249,7 +249,9 @@ object Compat {
                             sb.toString().trimEnd('；')
                         }
                     } else null
-                    PreflightResult(true, runtime, compatible, reqText, null)
+                    PreflightResult(true, runtime, compatible, reqText, null).also {
+                        it.exempted = !compatible && (issue as? JSONObject)?.optBoolean("exempted") == true
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -285,6 +287,23 @@ object Installer {
     private fun readProfile(env: DshEnv, profile: String): JSONObject? {
         val text = RootShell.readFile(profilePath(env, profile)) ?: return null
         return try { JSONObject(text) } catch (e: Exception) { null }
+    }
+
+    /**
+     * Android 进程默认 umask 0077；pnpm/dsh 子进程会把 profile 的 package.json 与
+     * pnpm-lock.yaml 写成 0600。安装命令紧接着再读就 EACCES。
+     * 安装前后各修一次，也让「已经坏掉的 profile」能在重试时恢复。
+     */
+    private fun repairProfilePerms(env: DshEnv, profile: String) {
+        val dir = env.hostPath("${env.dshHome}/profiles/$profile")
+        RootShell.run(
+            "chmod 755 " + RootShell.q(dir) + " 2>/dev/null; " +
+                "chmod 644 " + RootShell.q("$dir/package.json") + " " +
+                RootShell.q("$dir/pnpm-lock.yaml") + " " +
+                RootShell.q("$dir/pnpm-workspace.yaml") + " " +
+                RootShell.q("$dir/cordis.patch.yml") + " 2>/dev/null; true",
+            20_000
+        )
     }
 
 
@@ -675,7 +694,7 @@ object Installer {
         opDir: File,
         scriptsDir: File,
         cacheDir: File,
-        allowDirect: Boolean = true
+        allowDirect: Boolean = true, runtime: String = env.dshVersion
     ): InstallResult {
         val steps = ArrayList<Step>()
         val targetInside = pkg.targetInside(env)
@@ -701,26 +720,43 @@ object Installer {
             val r2 = Proot.exec(
                 env,
                 listOf("/usr/local/bin/dsh", "plugin", "--profile", profile, "allow-version",
-                    "${pkg.name}@${pkg.version}", "--dsh-version", env.dshVersion, "--accept-risk"),
+                    "${pkg.name}@${pkg.version}", "--dsh-version", runtime, "--accept-risk"),
                 180_000
             )
             if (r2.ok) {
-                steps.add(Step("登记版本豁免", true, "${pkg.name}@${pkg.version} → ${env.dshVersion}"))
+                steps.add(Step("登记版本豁免", true, "${pkg.name}@${pkg.version} → $runtime"))
                 normalizeDshHome(env)
-            } else if (directExemption(env, profile, pkg.name, pkg.version, env.dshVersion, cacheDir)) {
+            } else if (directExemption(env, profile, pkg.name, pkg.version, runtime, cacheDir)) {
                 steps.add(Step("登记版本豁免", true, "已直接写入 compatibility.json"))
             } else {
                 steps.add(Step("登记版本豁免", false, tail(r2)))
             }
         }
 
-        val r3 = Proot.exec(
+        var r3 = Proot.exec(
             env,
             listOf("/usr/local/bin/dsh", "plugin", "--profile", profile, "add", targetInside),
             300_000
         )
         if (!r3.ok) {
+            // 典型失败：pnpm 在 umask 0077 下把 profile/package.json 写成 0600，
+            // 紧接着的读取就 EACCES。先修权限再重试一次，仍失败才走直接写入。
+            Logx.i("DSH CLI 首次失败，修正 profile 权限后重试一次：" + tail(r3))
+            repairProfilePerms(env, profile)
+            r3 = Proot.exec(
+                env,
+                listOf("/usr/local/bin/dsh", "plugin", "--profile", profile, "add", targetInside),
+                300_000
+            )
+        }
+        if (!r3.ok) {
             steps.add(Step("调用 DSH 安装命令", false, tail(r3)))
+            // 清理本次可能留下的坏链接，避免下次启动时 realpath 失败。
+            val badLink = env.hostPath("${env.dshHome}/profiles/$profile/node_modules/${pkg.name}")
+            RootShell.run(
+                "if [ -L " + RootShell.q(badLink) + " ]; then rm -f " + RootShell.q(badLink) + "; fi; true",
+                20_000
+            )
             if (!allowDirect) {
                 Logx.i("安全模式：DSH CLI 不可用，已停止，不改动 profile 配置")
                 return InstallResult(
@@ -743,6 +779,7 @@ object Installer {
             return InstallResult(true, steps, direct.message)
         }
         steps.add(Step("调用 DSH 安装命令", true))
+        repairProfilePerms(env, profile)
         val materialized = materializeEntry(env, profile, pkg.name)
         if (materialized) steps.add(Step("固化插件目录", true, "node_modules/${pkg.name} 已换成真实目录"))
         else steps.add(Step("固化插件目录", false, "软链接未能替换，重启后可能仍失败"))
@@ -762,9 +799,12 @@ object Installer {
             ?.optJSONArray("bundles")?.toStringList() ?: emptyList()).contains(pkg.name)
         if (pkg.kind != "npm" && !enabled) {
             steps.add(Step("校验安装结果", true, "已安装，但未自动启用（可在列表里手动启用）"))
-        } else {
-            steps.add(Step("校验安装结果", true, dep))
+            return InstallResult(true, steps, "安装成功。插件已安装但未启用，可在「已安装插件」里点【启用】。")
         }
+        if (enabled && setPatchDisabled(env, profile, pkg.name, false, cacheDir)) {
+            steps.add(Step("同步插件补丁开关", true, "cordis.patch.yml 里的 disabled 已改为 false"))
+        }
+        steps.add(Step("校验安装结果", true, dep))
         return InstallResult(true, steps, "安装成功。重启 dsh-Go 后插件生效。")
     }
 
@@ -901,7 +941,63 @@ object Installer {
         normalizeDshHome(env)
         steps.add(Step(if (enabled) "启用插件" else "停用插件", true))
         if (bk != null) steps.add(Step("已备份原配置", true, bk))
+        if (enabled && setPatchDisabled(env, profile, name, false, cacheDir)) {
+            Logx.i("已同步 cordis.patch.yml：$name disabled=false")
+            steps.add(Step("同步插件补丁开关", true, "cordis.patch.yml 里的 disabled 已改为 false"))
+        }
         return InstallResult(true, steps, "已" + (if (enabled) "启用" else "停用") + " $name。重启 dsh-Go 后生效。")
+    }
+
+    /**
+     * 启用 bundle 后，把 profile 的 cordis.patch.yml 里同名条目的 disabled 同步为 false。
+     *
+     * patch 里的 disabled 优先级高于 profile 的 bundles 列表：只改 bundles 的话，用户会看到
+     * 「已启用」但插件实际没加载。只在能定位到同名 `- id:` 块、且块内本来就有 `disabled:`
+     * 行时才改；找不到就不动文件（绝不新增条目）。
+     */
+    private fun setPatchDisabled(
+        env: DshEnv, profile: String, name: String, disabled: Boolean, cacheDir: File
+    ): Boolean {
+        val host = env.hostPath("${env.dshHome}/profiles/$profile/cordis.patch.yml")
+        val text = RootShell.readFile(host) ?: return false
+        val crlf = text.contains("\r\n")
+        val idRe = Regex("^-\\s*(id|name):\\s*[\"']?" + Regex.escape(name) + "[\"']?\\s*$")
+        val disRe = Regex("^(\\s*)disabled:\\s*(true|false)\\s*$")
+        var inBlock = false
+        var changed = false
+        val out = ArrayList<String>()
+        for (raw in text.split("\n")) {
+            val line = raw.trimEnd('\r')
+            if (idRe.matches(line)) {
+                inBlock = true
+                out.add(raw)
+                continue
+            }
+            if (inBlock && line.isNotBlank() && !line.startsWith(" ") && !line.startsWith("\t")) inBlock = false
+            if (inBlock) {
+                val m = disRe.find(line)
+                if (m != null) {
+                    out.add(m.groupValues[1] + "disabled: " + disabled)
+                    changed = true
+                    continue
+                }
+            }
+            out.add(raw)
+        }
+        if (!changed) {
+            Logx.i("cordis.patch.yml 里没有 $name 的 disabled 行，保持原样")
+            return false
+        }
+        val body = out.joinToString("\n")
+        return try {
+            val ok = RootShell.writeText(host, if (crlf) body.replace("\n", "\r\n") else body, cacheDir)
+            // root 写过的文件要还给 dsh-Go：安全模式改名、引擎读取都以 App uid 进行。
+            if (ok) fixOwnership(env, listOf("${env.dshHome}/profiles/$profile/cordis.patch.yml"))
+            ok
+        } catch (t: Throwable) {
+            Logx.i("同步 cordis.patch.yml 的 disabled 失败：${t.message}")
+            false
+        }
     }
 
     // ---------- 解除版本限制 ----------
